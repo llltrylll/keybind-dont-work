@@ -1,0 +1,22 @@
+name: Build teclado-fix
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [teclado-fix]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build (release, x64)
+        run: cargo build --release --locked
+
+      - name: Upload exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ferrovox-teclado-fix
+          path: target/release/ferrovox.exe
+          if-no-files-found: error

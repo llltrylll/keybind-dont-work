@@ -5,11 +5,13 @@ use crossbeam_channel::Sender;
 use parking_lot::{Mutex, RwLock};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 #[derive(Clone, Default)]
@@ -36,6 +38,17 @@ pub struct HookShared {
 
 static SHARED: OnceLock<Arc<HookShared>> = OnceLock::new();
 const WM_REFRESH_MOUSE: u32 = WM_APP + 1;
+const WM_REINSTALL_KB: u32 = WM_APP + 2;
+
+// Zeitstempel (ms seit Programmstart) des letzten Tastatur-Hook-Ereignisses.
+// Bleibt er stehen, obwohl Tasten gedrückt werden, ist der Hook tot oder wird blockiert.
+static KB_LAST_EVENT_MS: AtomicU64 = AtomicU64::new(0);
+static KB_EVER_SEEN: AtomicBool = AtomicBool::new(false);
+static START: OnceLock<Instant> = OnceLock::new();
+
+fn now_ms() -> u64 {
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
 
 impl HookShared {
     pub fn set_map(&self, map: HashMap<u32, Action>, always: HashSet<u32>, mouse: bool) {
@@ -86,11 +99,31 @@ pub fn start(tx: Sender<Action>) -> Arc<HookShared> {
         mouse_wanted: AtomicBool::new(false),
     });
     let _ = SHARED.set(shared.clone());
+    let _ = now_ms();
     std::thread::Builder::new()
         .name("ferrovox-hook".into())
         .spawn(hook_thread)
         .expect("Hook-Thread");
+    std::thread::Builder::new()
+        .name("ferrovox-keypoll".into())
+        .spawn(poll_thread)
+        .expect("Poll-Thread");
     shared
+}
+
+fn install_kb(hinst: HINSTANCE, kb: &mut Option<HHOOK>) {
+    unsafe {
+        if let Some(old) = kb.take() {
+            let _ = UnhookWindowsHookEx(old);
+        }
+        match SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_proc), hinst, 0) {
+            Ok(h) => {
+                *kb = Some(h);
+                log::info!("Tastatur-Hook installiert");
+            }
+            Err(e) => log::error!("Tastatur-Hook konnte nicht installiert werden: {e}"),
+        }
+    }
 }
 
 fn hook_thread() {
@@ -98,10 +131,8 @@ fn hook_thread() {
     unsafe {
         sh.thread_id.store(GetCurrentThreadId(), Ordering::Relaxed);
         let hinst: HINSTANCE = GetModuleHandleW(None).map(|h| h.into()).unwrap_or_default();
-        let kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_proc), hinst, 0);
-        if let Err(e) = &kb {
-            log::error!("Tastatur-Hook konnte nicht installiert werden: {e}");
-        }
+        let mut kb: Option<HHOOK> = None;
+        install_kb(hinst, &mut kb);
         let mut mouse: Option<HHOOK> = None;
         let mut msg = MSG::default();
         let sync_mouse = |mouse: &mut Option<HHOOK>| {
@@ -118,6 +149,10 @@ fn hook_thread() {
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if msg.message == WM_REFRESH_MOUSE {
                 sync_mouse(&mut mouse);
+                continue;
+            }
+            if msg.message == WM_REINSTALL_KB {
+                install_kb(hinst, &mut kb);
                 continue;
             }
             let _ = TranslateMessage(&msg);
@@ -258,8 +293,85 @@ fn handle_key(vk: u16, down: bool) -> bool {
     })
 }
 
+/// Plan B: fragt den Tastenzustand direkt bei Windows ab (unabhängig vom Hook).
+/// Greift nur, wenn der Tastatur-Hook keine Ereignisse mehr liefert; versucht dann auch,
+/// den Hook neu zu installieren.
+fn poll_thread() {
+    let sh = SHARED.get().expect("Hook nicht initialisiert").clone();
+    let key_down = |vk: u16| unsafe { (GetAsyncKeyState(vk as i32) as u16) & 0x8000 != 0 };
+    let mut prev = [false; 256];
+    for vk in 0x08..=0xFEu16 {
+        prev[vk as usize] = key_down(vk);
+    }
+    let mut last_reinstall = 0u64;
+    loop {
+        std::thread::sleep(Duration::from_millis(8));
+        let capturing = sh.capture.load(Ordering::SeqCst);
+        let map = sh.map.read().clone();
+        let mut watch: Vec<u16> = Vec::new();
+        if capturing {
+            watch.extend((0x08..=0xFEu16).filter(|&v| !is_modifier_vk(v)));
+        } else {
+            for k in map.keys() {
+                let vk = (*k & 0xFFFF) as u16;
+                if vk >= 0x08 && !watch.contains(&vk) {
+                    watch.push(vk);
+                }
+            }
+        }
+        for vk in 0x08..=0xFEu16 {
+            let down = key_down(vk);
+            let was = prev[vk as usize];
+            prev[vk as usize] = down;
+            if !down || was || is_modifier_vk(vk) || !watch.contains(&vk) {
+                continue;
+            }
+            // Erst NACH dem Lesen des Tastenzustands prüfen: der Hook läuft vor Windows' eigener
+            // Zustandsaktualisierung, hat also bei einem lebenden Hook den Zeitstempel schon gesetzt.
+            let now = now_ms();
+            if now.saturating_sub(KB_LAST_EVENT_MS.load(Ordering::Relaxed)) <= 200 {
+                continue;
+            }
+            // Taste neu gedrückt, aber der Tastatur-Hook hat nichts gemeldet.
+            if now.saturating_sub(last_reinstall) > 2000 {
+                last_reinstall = now;
+                log::warn!("Tastatur-Hook liefert keine Ereignisse (Taste {vk:#04x}) – installiere neu, nutze Abfrage als Ersatz");
+                let tid = sh.thread_id.load(Ordering::Relaxed);
+                if tid != 0 {
+                    unsafe {
+                        let _ = PostThreadMessageW(tid, WM_REINSTALL_KB, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+            let mut st = HookState { down: [false; 256], swallowed: [false; 256], digits: String::new(), digit_mode: 0 };
+            for m in [0x10u16, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5] {
+                st.down[m as usize] = key_down(m);
+            }
+            let (mods, side) = st.mods();
+            if sh.capture.swap(false, Ordering::SeqCst) {
+                if let Some(tx) = sh.capture_tx.lock().take() {
+                    let _ = tx.send(Hotkey::new(vk, mods, side));
+                }
+                sh.refresh_mouse();
+                continue;
+            }
+            let enabled = sh.enabled.load(Ordering::Relaxed);
+            let key = Hotkey::new(vk, mods, side).match_key(sh.distinguish.load(Ordering::Relaxed));
+            if let Some(action) = map.get(&key).cloned() {
+                if enabled || sh.always.read().contains(&key) {
+                    let _ = sh.tx.send(action);
+                }
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn kb_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
+        KB_LAST_EVENT_MS.store(now_ms(), Ordering::Relaxed);
+        if !KB_EVER_SEEN.swap(true, Ordering::Relaxed) {
+            log::info!("Tastatur-Hook empfängt Ereignisse");
+        }
         let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         if kb.dwExtraInfo != INJECT_TAG {
             let msg = wparam.0 as u32;
