@@ -5,6 +5,9 @@ on:
   push:
     branches: [teclado-fix]
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
@@ -20,3 +23,11 @@ jobs:
           name: Ferrovox-teclado-fix
           path: target/release/ferrovox.exe
           if-no-files-found: error
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: teclado-fix-v1
+          name: Ferrovox teclado-fix v1
+          prerelease: true
+          files: target/release/ferrovox.exe
